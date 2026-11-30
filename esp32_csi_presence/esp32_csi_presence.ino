@@ -1,37 +1,30 @@
 /*
-  ESP32-S3 Wi-Fi CSI 人検知（試作 1〜2 週目）
+  ESP32-S3 Wi-Fi CSI 人検知（2 台構成の受信側）
 
-  自宅のルーターに 1 秒 100 回 ping を送り、返ってくる電波の CSI
-  （チャネル状態情報）から「部屋で人が動いているか」を判定する。
+  送信機（csi_tx）が 1 秒 100 回出す電波の CSI（チャネル状態情報）から、
+  「送信機と受信機の間・周りで人が動いているか」を判定する。
+  家の Wi-Fi・ルーターは使わない。
 
   - ボード：ESP32-S3（Freenove ESP32-S3 WROOM で想定）
   - Arduino IDE：ボード「ESP32S3 Dev Module」、esp32 ボードパッケージ 3.x
-  - 出力：シリアルプロッタ（115200bps）でグラフ表示
-  - 内蔵 RGB LED（GPIO48）：緑＝無人、赤＝人の動きあり、青＝基準値の測定中、黄＝CSI が来ていない
-  - TEXT_MODE 1 にするとシリアルモニタで日本語の状態表示
+  - 出力：シリアルプロッタ（TEXT_MODE 0）か、シリアルモニタ（TEXT_MODE 1）。115200bps
+  - 内蔵 RGB LED（GPIO48）：緑＝無人、赤＝人の動きあり、青＝基準値の測定中、黄＝送信機の電波が来ていない
 
   使い方：
-  1. 下の WIFI_SSID / WIFI_PASS を自宅の 2.4GHz の Wi-Fi に書き換える
-  2. 書き込んで、ツール → シリアルプロッタ（115200bps）を開く
+  1. 送信機（csi_tx）を別の ESP32 に書き込み、3〜5m 離して置く。CHANNEL と TX_MAC は両方で同じにする
+  2. これを書き込み、シリアルモニタかプロッタを開く
   3. 起動したら 10 秒以内に部屋を出て、さらに 15 秒待つ（LED が青の間に無人の基準値を取る）
-  4. 歩くと motion の線が threshold を超え、LED が赤になる
+  4. 送信機と受信機の間を歩くと LED が赤になる
   5. 基準値を測り直したいときは、シリアルで「c」を送信して 10 秒以内に部屋を出る
 */
 
 #include <WiFi.h>
 #include "esp_wifi.h"
-#include "ping/ping_sock.h"
-#include "lwip/ip_addr.h"
 
 // ===== 設定 =====
-// Wi-Fi の名前とパスワードは、同じフォルダの secrets.h に書く
-// （スケッチを更新しても消えない。secrets.h は Git には上げない）
-#if __has_include("secrets.h")
-#include "secrets.h"
-#else
-const char *WIFI_SSID = "YOUR_2.4GHz_SSID";
-const char *WIFI_PASS = "YOUR_PASSWORD";
-#endif
+// 送信機（csi_tx）と同じにする
+const uint8_t CHANNEL = 6;
+const uint8_t TX_MAC[6] = {0x1a, 0x00, 0x00, 0x00, 0x00, 0x00};
 
 // 0 = シリアルプロッタ用（動きの強さを表示）
 // 1 = 生データ出力（CSV。あとで Python で呼吸解析などに使う）。921600bps
@@ -40,9 +33,8 @@ const char *WIFI_PASS = "YOUR_PASSWORD";
 // RAW_MODE 0 のときの表示方法
 // 0 = シリアルプロッタ用（数値だけを出す。文字は出さない）
 // 1 = シリアルモニタ用（1 秒ごとに日本語で状態を表示）
-#define TEXT_MODE 0
+#define TEXT_MODE 1
 
-const int PING_HZ = 50;               // ルーターへの ping 回数／秒（多すぎるとルーターに切断されることがある）
 const uint32_t CALIB_DELAY_MS = 10000; // 起動（または c 送信）から測定開始までの時間。この間に部屋を出る
 const uint32_t CALIB_MS = 25000;       // 測定終了までの時間（10〜25 秒の 15 秒間、無人の状態を測る）
 const uint32_t HOLD_MS = 5000;        // 動きが止まってから「無人」にするまでの時間
@@ -60,11 +52,9 @@ const int LED_PIN = 48;               // Freenove ESP32-S3 の RGB LED
 #endif
 
 #define MAX_SC 64     // LLTF のサブキャリア数
-#define BLOCK_RING 40   // 平均したまとまりの履歴（メモリを Wi-Fi 用に残すため小さくしている）
+#define BLOCK_RING 40   // 平均したまとまりの履歴
 
-static uint8_t g_bssid[6];
-static volatile int g_lastDiscReason = 0;  // 最後に Wi-Fi が切れた理由（0 = 切れていない）
-static volatile uint32_t g_discCount = 0;
+static volatile int g_lastRssi = 0;
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // コールバック → loop へ渡すデータ
@@ -93,7 +83,8 @@ static void ledColor(uint8_t r, uint8_t g, uint8_t b) {
 // Wi-Fi タスクから呼ばれる。重い処理・Serial 出力はしない。
 static void csiCallback(void *ctx, wifi_csi_info_t *info) {
   if (!info || !info->buf || info->len < 4) return;
-  if (memcmp(info->mac, g_bssid, 6) != 0) return;  // ルーター以外の電波は無視
+  if (memcmp(info->mac, TX_MAC, 6) != 0) return;  // 送信機以外の電波は無視
+  g_lastRssi = info->rx_ctrl.rssi;
 
   int n = info->len / 2;
   if (n > MAX_SC) n = MAX_SC;
@@ -112,7 +103,7 @@ static void csiCallback(void *ctx, wifi_csi_info_t *info) {
   if (valid < 10 || sum <= 0) return;
   float mean = sum / valid;
 
-  // 平均で割って「形」だけを見る（ルーター側の出力やゲインの変化を打ち消す）
+  // 平均で割って「形」だけを見る（送信の強さや受信ゲインの変化を打ち消す）
   // SMOOTH フレームずつ平均して、まとまり 1 個にする
   static float acc[MAX_SC];
   static int accN = 0;
@@ -142,40 +133,17 @@ static void csiCallback(void *ctx, wifi_csi_info_t *info) {
 #endif
 }
 
-static void startPing() {
-  esp_ping_config_t cfg;
-  memset(&cfg, 0, sizeof(cfg));
-  cfg.count = ESP_PING_COUNT_INFINITE;
-  cfg.interval_ms = 1000 / PING_HZ;
-  cfg.timeout_ms = 1000;
-  cfg.data_size = 1;
-  cfg.tos = 0;
-  cfg.ttl = 64;
-  cfg.task_stack_size = 3072;
-  cfg.task_prio = 2;
-  cfg.interface = 0;
-  IPAddress gw = WiFi.gatewayIP();
-  cfg.target_addr.type = IPADDR_TYPE_V4;
-  cfg.target_addr.u_addr.ip4.addr = (uint32_t)gw;
-
-  esp_ping_callbacks_t cbs;
-  memset(&cbs, 0, sizeof(cbs));
-  esp_ping_handle_t h;
-  if (esp_ping_new_session(&cfg, &cbs, &h) == ESP_OK) {
-    esp_ping_start(h);
-  } else {
-    LOG("ping の開始に失敗\n");
-  }
-}
-
-static void startCsi() {
-  wifi_ap_record_t ap;
-  esp_wifi_sta_get_ap_info(&ap);
-  memcpy(g_bssid, ap.bssid, 6);
+static void startRadio() {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  esp_wifi_set_ps(WIFI_PS_NONE);  // 省電力で受信が間引かれるのを防ぐ
+  esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+  esp_err_t e1 = esp_wifi_set_promiscuous(true);  // 自分宛てでない電波（送信機のブロードキャスト）も受け取る
+  esp_err_t e2 = esp_wifi_set_channel(CHANNEL, WIFI_SECOND_CHAN_NONE);
 
   wifi_csi_config_t c;
   memset(&c, 0, sizeof(c));
-  c.lltf_en = true;            // ルーターとの互換性のため LLTF のみ（esp-csi と同じ設定）
+  c.lltf_en = true;
   c.htltf_en = false;
   c.stbc_htltf2_en = false;
   c.ltf_merge_en = true;
@@ -183,12 +151,14 @@ static void startCsi() {
   c.manu_scale = true;
   c.shift = true;
 
-  esp_wifi_set_csi_config(&c);
-  esp_wifi_set_csi_rx_cb(csiCallback, nullptr);
-  esp_wifi_set_csi(true);
+  esp_err_t e3 = esp_wifi_set_csi_config(&c);
+  esp_err_t e4 = esp_wifi_set_csi_rx_cb(csiCallback, nullptr);
+  esp_err_t e5 = esp_wifi_set_csi(true);
+  LOG("受信モード %s / チャンネル %d 設定 %s / CSI 設定 %s / コールバック %s / 開始 %s\n",
+      esp_err_to_name(e1), CHANNEL, esp_err_to_name(e2), esp_err_to_name(e3),
+      esp_err_to_name(e4), esp_err_to_name(e5));
 }
 
-// 直近 count 個の差分の平均
 // 直近 count 個のまとまりの間に、電波の「形」がどれだけゆらいだか（%）
 // 1 フレームずつの差だと測定ノイズばかり拾うので、
 // SMOOTH フレームずつ平均したものの、時間方向のばらつき（標準偏差）を見る
@@ -233,26 +203,8 @@ void setup() {
   delay(500);
   ledColor(0, 0, 20);
 
-  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
-    g_lastDiscReason = info.wifi_sta_disconnected.reason;
-    g_discCount = g_discCount + 1;
-  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  WiFi.setSleep(false);  // 省電力で受信が間引かれるのを防ぐ
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  LOG("Wi-Fi 接続中");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    LOG(".");
-  }
-  LOG("\n");
-  LOG("接続 OK  IP %s  ルーター %s  チャンネル %d  電波強度 %d dBm\n",
-                WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
-                WiFi.channel(), WiFi.RSSI());
-
-  startCsi();
-  startPing();
+  LOG("\n=== CSI 受信機 ===\n");
+  startRadio();
 #if RAW_MODE
   Serial.println("ms,rssi,len,data(imag,real,...)");
 #endif
@@ -278,23 +230,6 @@ void loop() {
   uint32_t now = millis();
 
   static uint32_t pps = 0;
-
-  // Wi-Fi が切れていたら再接続し、つながったらルーターの MAC を取り直す
-  static bool wasConnected = true;
-  static uint32_t lastReconnect = 0;
-  bool connected = WiFi.status() == WL_CONNECTED;
-  if (!connected && now - lastReconnect > 5000) {
-    LOG("Wi-Fi 切断中（理由コード %d、切断 %lu 回目）。再接続します\n",
-        g_lastDiscReason, (unsigned long)g_discCount);
-    WiFi.reconnect();
-    lastReconnect = now;
-  }
-  if (connected && !wasConnected) {
-    wifi_ap_record_t ap;
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) memcpy(g_bssid, ap.bssid, 6);
-    LOG("Wi-Fi 再接続 OK  チャンネル %d  電波強度 %d dBm\n", WiFi.channel(), WiFi.RSSI());
-  }
-  wasConnected = connected;
 
   // シリアルで「c」を送ると基準値を測り直す（送ったら 10 秒以内に部屋を出る）
   while (Serial.available()) {
@@ -347,7 +282,7 @@ void loop() {
     }
   }
 
-  // LED：黄＝CSI が来ていない、青＝基準値の測定中、赤＝人の動きあり、緑＝無人
+  // LED：黄＝送信機の電波が来ていない、青＝基準値の測定中、赤＝人の動きあり、緑＝無人
   if (pps < 5 && now - t0 > 3000) ledColor(30, 20, 0);   // ほぼ届いていない時だけ黄
   else if (!calibrated) ledColor(0, 0, 20);
   else if (present) ledColor(40, 0, 0);
@@ -357,8 +292,8 @@ void loop() {
   if (now - lastText >= 1000) {
     lastText = now;
     Serial.printf("CSI受信 %3lu回/秒  電波 %4d dBm  motion %6.2f  threshold %6.2f  %s\n",
-                  (unsigned long)pps, connected ? (int)WiFi.RSSI() : 0, motion, threshold,
-                  !connected ? "Wi-Fi 切断中" :
+                  (unsigned long)pps, pps ? g_lastRssi : 0, motion, threshold,
+                  pps < 5 ? "送信機の電波が来ていない" :
                   !calibrated ? "基準値を測定中" : (present ? "人の動きあり" : "無人"));
   }
 #else
