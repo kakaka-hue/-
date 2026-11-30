@@ -42,7 +42,7 @@ const char *WIFI_PASS = "YOUR_PASSWORD";
 // 1 = シリアルモニタ用（1 秒ごとに日本語で状態を表示）
 #define TEXT_MODE 0
 
-const int PING_HZ = 100;              // ルーターへの ping 回数／秒
+const int PING_HZ = 50;               // ルーターへの ping 回数／秒（多すぎるとルーターに切断されることがある）
 const uint32_t CALIB_DELAY_MS = 10000; // 起動（または c 送信）から測定開始までの時間。この間に部屋を出る
 const uint32_t CALIB_MS = 25000;       // 測定終了までの時間（10〜25 秒の 15 秒間、無人の状態を測る）
 const uint32_t HOLD_MS = 5000;        // 動きが止まってから「無人」にするまでの時間
@@ -63,6 +63,8 @@ const int LED_PIN = 48;               // Freenove ESP32-S3 の RGB LED
 #define SHAPE_RING 200  // 電波の「形」の履歴
 
 static uint8_t g_bssid[6];
+static volatile int g_lastDiscReason = 0;  // 最後に Wi-Fi が切れた理由（0 = 切れていない）
+static volatile uint32_t g_discCount = 0;
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // コールバック → loop へ渡すデータ
@@ -224,7 +226,12 @@ void setup() {
   delay(500);
   ledColor(0, 0, 20);
 
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    g_lastDiscReason = info.wifi_sta_disconnected.reason;
+    g_discCount = g_discCount + 1;
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);  // 省電力で受信が間引かれるのを防ぐ
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   LOG("Wi-Fi 接続中");
@@ -265,6 +272,23 @@ void loop() {
 
   static uint32_t pps = 0;
 
+  // Wi-Fi が切れていたら再接続し、つながったらルーターの MAC を取り直す
+  static bool wasConnected = true;
+  static uint32_t lastReconnect = 0;
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (!connected && now - lastReconnect > 5000) {
+    LOG("Wi-Fi 切断中（理由コード %d、切断 %lu 回目）。再接続します\n",
+        g_lastDiscReason, (unsigned long)g_discCount);
+    WiFi.reconnect();
+    lastReconnect = now;
+  }
+  if (connected && !wasConnected) {
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) memcpy(g_bssid, ap.bssid, 6);
+    LOG("Wi-Fi 再接続 OK  チャンネル %d  電波強度 %d dBm\n", WiFi.channel(), WiFi.RSSI());
+  }
+  wasConnected = connected;
+
   // シリアルで「c」を送ると基準値を測り直す（送ったら 10 秒以内に部屋を出る）
   while (Serial.available()) {
     if (Serial.read() == 'c') {
@@ -296,12 +320,12 @@ void loop() {
   float motion = recentMotion(MOTION_WINDOW);
 
   if (!calibrated) {
-    if (now - t0 > CALIB_DELAY_MS) {  // 部屋を出るまでの時間は捨てる
+    if (now - t0 > CALIB_DELAY_MS && pps >= 10) {  // 部屋を出るまでの時間と、CSI が来ていない間は捨てる
       calSum += motion;
       calSq += motion * motion;
       calN++;
     }
-    if (now - t0 >= CALIB_MS && calN > 10) {
+    if (now - t0 >= CALIB_MS && calN > 50) {
       float m = calSum / calN;
       float sd = sqrtf(fmaxf(calSq / calN - m * m, 0));
       threshold = fmaxf(m + THRESH_SIGMA * sd, m * 1.5f);
@@ -325,8 +349,9 @@ void loop() {
 #if TEXT_MODE
   if (now - lastText >= 1000) {
     lastText = now;
-    Serial.printf("CSI受信 %3lu回/秒  motion %6.2f  threshold %6.2f  %s\n",
-                  (unsigned long)pps, motion, threshold,
+    Serial.printf("CSI受信 %3lu回/秒  電波 %4d dBm  motion %6.2f  threshold %6.2f  %s\n",
+                  (unsigned long)pps, connected ? (int)WiFi.RSSI() : 0, motion, threshold,
+                  !connected ? "Wi-Fi 切断中" :
                   !calibrated ? "基準値を測定中" : (present ? "人の動きあり" : "無人"));
   }
 #else
