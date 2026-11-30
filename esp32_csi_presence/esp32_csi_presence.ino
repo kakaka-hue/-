@@ -13,9 +13,9 @@
   使い方：
   1. 下の WIFI_SSID / WIFI_PASS を自宅の 2.4GHz の Wi-Fi に書き換える
   2. 書き込んで、ツール → シリアルプロッタ（115200bps）を開く
-  3. 起動後 10 秒は部屋から出るか、じっとしている（無人の基準値を取る）
+  3. 起動したら 10 秒以内に部屋を出て、さらに 15 秒待つ（LED が青の間に無人の基準値を取る）
   4. 歩くと motion の線が threshold を超え、LED が赤になる
-  5. 基準値を測り直したいときは、無人にしてからシリアルで「c」を送信
+  5. 基準値を測り直したいときは、シリアルで「c」を送信して 10 秒以内に部屋を出る
 */
 
 #include <WiFi.h>
@@ -43,10 +43,12 @@ const char *WIFI_PASS = "YOUR_PASSWORD";
 #define TEXT_MODE 0
 
 const int PING_HZ = 100;              // ルーターへの ping 回数／秒
-const uint32_t CALIB_MS = 10000;      // 起動後のキャリブレーション時間
+const uint32_t CALIB_DELAY_MS = 10000; // 起動（または c 送信）から測定開始までの時間。この間に部屋を出る
+const uint32_t CALIB_MS = 25000;       // 測定終了までの時間（10〜25 秒の 15 秒間、無人の状態を測る）
 const uint32_t HOLD_MS = 5000;        // 動きが止まってから「無人」にするまでの時間
 const float THRESH_SIGMA = 4.0f;      // しきい値 = 平均 + 4σ
-const int MOTION_WINDOW = 100;        // 何フレーム分を平均するか（100 = 約 1 秒。大きいほど安定・反応は遅い）
+const int MOTION_WINDOW = 150;        // 何フレーム分のゆらぎを見るか（大きいほど安定・反応は遅い。最大 SHAPE_RING）
+const int SMOOTH = 5;                 // ノイズを減らすため、何フレームずつ平均してから見るか
 const int LED_PIN = 48;               // Freenove ESP32-S3 の RGB LED
 // =================
 
@@ -58,14 +60,14 @@ const int LED_PIN = 48;               // Freenove ESP32-S3 の RGB LED
 #endif
 
 #define MAX_SC 64     // LLTF のサブキャリア数
-#define RING 256      // 差分値のリングバッファ
+#define SHAPE_RING 200  // 電波の「形」の履歴
 
 static uint8_t g_bssid[6];
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // コールバック → loop へ渡すデータ
-static float g_diffRing[RING];
-static uint32_t g_diffHead = 0;   // g_mux で保護
+static float g_shape[SHAPE_RING][MAX_SC];  // g_mux で保護
+static uint32_t g_shapeHead = 0;           // g_mux で保護
 static uint32_t g_frames = 0;     // g_mux で保護
 
 #if RAW_MODE
@@ -96,8 +98,6 @@ static void csiCallback(void *ctx, wifi_csi_info_t *info) {
   const int8_t *b = info->buf;
 
   // 振幅を計算（buf は [虚部, 実部] の順）
-  static float prevShape[MAX_SC];
-  static bool hasPrev = false;
   float amp[MAX_SC];
   float sum = 0;
   int valid = 0;
@@ -111,22 +111,14 @@ static void csiCallback(void *ctx, wifi_csi_info_t *info) {
   float mean = sum / valid;
 
   // 平均で割って「形」だけを見る（ルーター側の出力やゲインの変化を打ち消す）
-  float diff = 0;
-  for (int i = 0; i < n; i++) {
-    float s = amp[i] / mean;
-    if (hasPrev && amp[i] > 0) diff += fabsf(s - prevShape[i]);
-    prevShape[i] = s;
-  }
-  diff = diff / valid * 100.0f;  // 1 フレームあたりの形の変化（%）
+  float shape[MAX_SC];
+  for (int i = 0; i < MAX_SC; i++) shape[i] = (i < n) ? amp[i] / mean : 0;
 
   portENTER_CRITICAL(&g_mux);
-  if (hasPrev) {
-    g_diffRing[g_diffHead % RING] = diff;
-    g_diffHead++;
-  }
+  memcpy(g_shape[g_shapeHead % SHAPE_RING], shape, sizeof(shape));
+  g_shapeHead++;
   g_frames++;
   portEXIT_CRITICAL(&g_mux);
-  hasPrev = true;
 
 #if RAW_MODE
   RawFrame f;
@@ -185,17 +177,41 @@ static void startCsi() {
 }
 
 // 直近 count 個の差分の平均
+// 直近 count フレームの間に、電波の「形」がどれだけゆらいだか（%）
+// 1 フレームずつの差だと測定ノイズばかり拾うので、
+// SMOOTH フレームずつ平均してから、時間方向のばらつき（標準偏差）を見る
+static float g_win[SHAPE_RING][MAX_SC];
 static float recentMotion(int count) {
-  float s = 0;
-  int got = 0;
   portENTER_CRITICAL(&g_mux);
-  uint32_t head = g_diffHead;
-  for (int i = 1; i <= count && i <= (int)head && i <= RING; i++) {
-    s += g_diffRing[(head - i) % RING];
-    got++;
+  uint32_t head = g_shapeHead;
+  if (count > SHAPE_RING) count = SHAPE_RING;
+  if ((uint32_t)count > head) count = head;
+  for (int k = 0; k < count; k++) {
+    memcpy(g_win[k], g_shape[(head - count + k) % SHAPE_RING], sizeof(g_win[0]));
   }
   portEXIT_CRITICAL(&g_mux);
-  return got ? s / got : 0;
+
+  int blocks = count / SMOOTH;
+  if (blocks < 3) return 0;
+  float total = 0;
+  int used = 0;
+  for (int i = 0; i < MAX_SC; i++) {
+    float sum = 0, sq = 0;
+    bool zero = false;
+    for (int b = 0; b < blocks; b++) {
+      float v = 0;
+      for (int k = 0; k < SMOOTH; k++) v += g_win[b * SMOOTH + k][i];
+      v /= SMOOTH;
+      if (v == 0) zero = true;
+      sum += v;
+      sq += v * v;
+    }
+    if (zero) continue;  // 使われていないサブキャリアは飛ばす
+    float m = sum / blocks;
+    total += sqrtf(fmaxf(sq / blocks - m * m, 0));
+    used++;
+  }
+  return used ? total / used * 100.0f : 0;
 }
 
 void setup() {
@@ -249,7 +265,7 @@ void loop() {
 
   static uint32_t pps = 0;
 
-  // シリアルで「c」を送ると基準値を測り直す（部屋を無人にしてから送る）
+  // シリアルで「c」を送ると基準値を測り直す（送ったら 10 秒以内に部屋を出る）
   while (Serial.available()) {
     if (Serial.read() == 'c') {
       t0 = now;
@@ -280,7 +296,7 @@ void loop() {
   float motion = recentMotion(MOTION_WINDOW);
 
   if (!calibrated) {
-    if (now - t0 > 2000) {  // 最初の 2 秒は捨てる
+    if (now - t0 > CALIB_DELAY_MS) {  // 部屋を出るまでの時間は捨てる
       calSum += motion;
       calSq += motion * motion;
       calN++;
