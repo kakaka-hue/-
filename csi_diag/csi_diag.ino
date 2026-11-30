@@ -29,6 +29,15 @@ const int ARP_HZ = 50;  // ルーターへの ARP 問い合わせ回数／秒（
 static uint8_t g_bssid[6];
 static volatile uint32_t g_csiAll = 0, g_csiRouter = 0;
 static volatile uint32_t g_arpSent = 0;
+static volatile uint32_t g_rxAll = 0, g_rxRouter = 0;
+
+// 無線で受け取ったパケットを全部数える（CSI とは別に、電波自体が届いているかの確認）
+static void promiscCb(void *buf, wifi_promiscuous_pkt_type_t type) {
+  g_rxAll = g_rxAll + 1;
+  const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *)buf;
+  // 802.11 ヘッダの送信元アドレス（addr2）は 10 バイト目から
+  if (pkt->rx_ctrl.sig_len >= 16 && memcmp(pkt->payload + 10, g_bssid, 6) == 0) g_rxRouter = g_rxRouter + 1;
+}
 static struct netif *g_netif = nullptr;
 static ip4_addr_t g_gw;
 static volatile int g_discReason = 0;
@@ -101,6 +110,14 @@ void setup() {
   Serial.printf("CSI コールバック %s\n", esp_err_to_name(esp_wifi_set_csi_rx_cb(csiCb, nullptr)));
   Serial.printf("CSI 開始 %s\n", esp_err_to_name(esp_wifi_set_csi(true)));
 
+  // 診断のため、周りの電波を全部受け取るモードにする
+  wifi_promiscuous_filter_t flt;
+  flt.filter_mask = WIFI_PROMIS_FILTER_MASK_ALL;
+  esp_wifi_set_promiscuous_filter(&flt);
+  esp_wifi_set_promiscuous_rx_cb(promiscCb);
+  Serial.printf("全受信モード %s\n", esp_err_to_name(esp_wifi_set_promiscuous(true)));
+  Serial.printf("Arduino ESP32 バージョン %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR, ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
+
   // ARP でルーターに返事をさせる
   g_netif = (struct netif *)esp_netif_get_netif_impl(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"));
   g_gw.addr = (uint32_t)WiFi.gatewayIP();
@@ -110,12 +127,13 @@ void setup() {
 }
 
 void loop() {
-  static uint32_t a0 = 0, r0 = 0, s0 = 0;
+  static uint32_t a0 = 0, r0 = 0, s0 = 0, p0 = 0, q0 = 0;
   delay(1000);
-  uint32_t a = g_csiAll, r = g_csiRouter, sn = g_arpSent;
-  Serial.printf("CSI全部 %3lu  CSIルーター %3lu  ARP送信 %3lu  Wi-Fi %s  電波 %d dBm  空きメモリ %u KB\n",
+  uint32_t a = g_csiAll, r = g_csiRouter, sn = g_arpSent, pa = g_rxAll, pr = g_rxRouter;
+  Serial.printf("受信全部 %4lu  受信ルーター %4lu  CSI全部 %3lu  CSIルーター %3lu  ARP送信 %3lu  Wi-Fi %s  電波 %d dBm  空きメモリ %u KB\n",
+                (unsigned long)(pa - p0), (unsigned long)(pr - q0),
                 (unsigned long)(a - a0), (unsigned long)(r - r0), (unsigned long)(sn - s0),
                 WiFi.status() == WL_CONNECTED ? "接続中" : "切断",
                 WiFi.RSSI(), (unsigned)(ESP.getFreeHeap() / 1024));
-  a0 = a; r0 = r; s0 = sn;
+  a0 = a; r0 = r; s0 = sn; p0 = pa; q0 = pr;
 }
