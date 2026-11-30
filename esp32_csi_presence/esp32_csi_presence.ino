@@ -23,8 +23,14 @@
 #include "lwip/ip_addr.h"
 
 // ===== 設定 =====
+// Wi-Fi の名前とパスワードは、同じフォルダの secrets.h に書く
+// （スケッチを更新しても消えない。secrets.h は Git には上げない）
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
 const char *WIFI_SSID = "YOUR_2.4GHz_SSID";
 const char *WIFI_PASS = "YOUR_PASSWORD";
+#endif
 
 // 0 = シリアルプロッタ用（動きの強さを表示）
 // 1 = 生データ出力（CSV。あとで Python で呼吸解析などに使う）。921600bps
