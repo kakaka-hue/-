@@ -47,8 +47,8 @@ const uint32_t CALIB_DELAY_MS = 10000; // 起動（または c 送信）から�
 const uint32_t CALIB_MS = 25000;       // 測定終了までの時間（10〜25 秒の 15 秒間、無人の状態を測る）
 const uint32_t HOLD_MS = 5000;        // 動きが止まってから「無人」にするまでの時間
 const float THRESH_SIGMA = 4.0f;      // しきい値 = 平均 + 4σ
-const int MOTION_WINDOW = 150;        // 何フレーム分のゆらぎを見るか（大きいほど安定・反応は遅い。最大 SHAPE_RING）
 const int SMOOTH = 5;                 // ノイズを減らすため、何フレームずつ平均してから見るか
+const int MOTION_BLOCKS = 20;         // 平均したまとまりを何個分見るか（20×5 = 100 フレーム ≒ 2 秒。最大 BLOCK_RING）
 const int LED_PIN = 48;               // Freenove ESP32-S3 の RGB LED
 // =================
 
@@ -60,7 +60,7 @@ const int LED_PIN = 48;               // Freenove ESP32-S3 の RGB LED
 #endif
 
 #define MAX_SC 64     // LLTF のサブキャリア数
-#define SHAPE_RING 200  // 電波の「形」の履歴
+#define BLOCK_RING 40   // 平均したまとまりの履歴（メモリを Wi-Fi 用に残すため小さくしている）
 
 static uint8_t g_bssid[6];
 static volatile int g_lastDiscReason = 0;  // 最後に Wi-Fi が切れた理由（0 = 切れていない）
@@ -68,8 +68,8 @@ static volatile uint32_t g_discCount = 0;
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // コールバック → loop へ渡すデータ
-static float g_shape[SHAPE_RING][MAX_SC];  // g_mux で保護
-static uint32_t g_shapeHead = 0;           // g_mux で保護
+static float g_block[BLOCK_RING][MAX_SC];  // g_mux で保護
+static uint32_t g_blockHead = 0;           // g_mux で保護
 static uint32_t g_frames = 0;     // g_mux で保護
 
 #if RAW_MODE
@@ -113,14 +113,24 @@ static void csiCallback(void *ctx, wifi_csi_info_t *info) {
   float mean = sum / valid;
 
   // 平均で割って「形」だけを見る（ルーター側の出力やゲインの変化を打ち消す）
-  float shape[MAX_SC];
-  for (int i = 0; i < MAX_SC; i++) shape[i] = (i < n) ? amp[i] / mean : 0;
+  // SMOOTH フレームずつ平均して、まとまり 1 個にする
+  static float acc[MAX_SC];
+  static int accN = 0;
+  for (int i = 0; i < MAX_SC; i++) acc[i] += (i < n) ? amp[i] / mean : 0;
+  accN++;
 
   portENTER_CRITICAL(&g_mux);
-  memcpy(g_shape[g_shapeHead % SHAPE_RING], shape, sizeof(shape));
-  g_shapeHead++;
+  if (accN >= SMOOTH) {
+    float *dst = g_block[g_blockHead % BLOCK_RING];
+    for (int i = 0; i < MAX_SC; i++) dst[i] = acc[i] / accN;
+    g_blockHead++;
+  }
   g_frames++;
   portEXIT_CRITICAL(&g_mux);
+  if (accN >= SMOOTH) {
+    memset(acc, 0, sizeof(acc));
+    accN = 0;
+  }
 
 #if RAW_MODE
   RawFrame f;
@@ -179,38 +189,35 @@ static void startCsi() {
 }
 
 // 直近 count 個の差分の平均
-// 直近 count フレームの間に、電波の「形」がどれだけゆらいだか（%）
+// 直近 count 個のまとまりの間に、電波の「形」がどれだけゆらいだか（%）
 // 1 フレームずつの差だと測定ノイズばかり拾うので、
-// SMOOTH フレームずつ平均してから、時間方向のばらつき（標準偏差）を見る
-static float g_win[SHAPE_RING][MAX_SC];
+// SMOOTH フレームずつ平均したものの、時間方向のばらつき（標準偏差）を見る
+static float g_win[BLOCK_RING][MAX_SC];
 static float recentMotion(int count) {
   portENTER_CRITICAL(&g_mux);
-  uint32_t head = g_shapeHead;
-  if (count > SHAPE_RING) count = SHAPE_RING;
+  uint32_t head = g_blockHead;
+  if (count > BLOCK_RING) count = BLOCK_RING;
   if ((uint32_t)count > head) count = head;
   for (int k = 0; k < count; k++) {
-    memcpy(g_win[k], g_shape[(head - count + k) % SHAPE_RING], sizeof(g_win[0]));
+    memcpy(g_win[k], g_block[(head - count + k) % BLOCK_RING], sizeof(g_win[0]));
   }
   portEXIT_CRITICAL(&g_mux);
 
-  int blocks = count / SMOOTH;
-  if (blocks < 3) return 0;
+  if (count < 3) return 0;
   float total = 0;
   int used = 0;
   for (int i = 0; i < MAX_SC; i++) {
     float sum = 0, sq = 0;
     bool zero = false;
-    for (int b = 0; b < blocks; b++) {
-      float v = 0;
-      for (int k = 0; k < SMOOTH; k++) v += g_win[b * SMOOTH + k][i];
-      v /= SMOOTH;
+    for (int k = 0; k < count; k++) {
+      float v = g_win[k][i];
       if (v == 0) zero = true;
       sum += v;
       sq += v * v;
     }
     if (zero) continue;  // 使われていないサブキャリアは飛ばす
-    float m = sum / blocks;
-    total += sqrtf(fmaxf(sq / blocks - m * m, 0));
+    float m = sum / count;
+    total += sqrtf(fmaxf(sq / count - m * m, 0));
     used++;
   }
   return used ? total / used * 100.0f : 0;
@@ -317,7 +324,7 @@ void loop() {
   if (now - lastPrint < 100) return;  // 10 回／秒で更新
   lastPrint = now;
 
-  float motion = recentMotion(MOTION_WINDOW);
+  float motion = recentMotion(MOTION_BLOCKS);
 
   if (!calibrated) {
     if (now - t0 > CALIB_DELAY_MS && pps >= 10) {  // 部屋を出るまでの時間と、CSI が来ていない間は捨てる
