@@ -279,16 +279,20 @@ void loop() {
     Serial.println();
   }
 #else
-  // プロッタ：呼吸の波形（一番ゆれの大きいサブキャリア、直近 0.5 秒の平均から窓の平均を引いたもの）
+  // プロッタ：呼吸の波形（呼吸のリズムが一番よく見えたサブキャリア）
+  // 直近 8 秒の平均を引いて遅いずれを消し、0.5 秒ならしたもの。呼吸に合わせて上下する
   float wave = 0;
-  if (n >= 5) {
-    float mAll = 0;
-    for (int t = 0; t < n; t++) mAll += s_copy[t][br.best];
-    mAll /= n;
-    for (int t = n - 5; t < n; t++) wave += s_copy[t][br.best];
-    wave = wave / 5 - mAll;
+  if (n >= 10) {
+    int k = br.best;
+    for (int t = n - 5; t < n; t++) {
+      int lo = t - 2 * HP_HALF < 0 ? 0 : t - 2 * HP_HALF;
+      float m = 0;
+      for (int j = lo; j <= t; j++) m += s_copy[j][k];
+      m /= (t - lo + 1);
+      wave += s_copy[t][k] - m;
+    }
+    wave /= 5;
   }
-  Serial.printf("wave:%.1f,bpm:%.1f,conf_x100:%.0f\n", wave, breathValid ? br.bpm : 0.0f,
-                breathValid ? br.conf * 100 : 0.0f);
+  Serial.printf("wave:%.2f,zero:0\n", wave);
 #endif
 }
