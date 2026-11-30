@@ -44,8 +44,8 @@ static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // コールバック → loop へ渡すデータ
 static float g_diffRing[RING];
-static volatile uint32_t g_diffHead = 0;
-static volatile uint32_t g_frames = 0;
+static uint32_t g_diffHead = 0;   // g_mux で保護
+static uint32_t g_frames = 0;     // g_mux で保護
 
 #if RAW_MODE
 struct RawFrame {
@@ -228,7 +228,9 @@ void loop() {
 
   // 受信が来ているかの確認（5 秒ごと）
   if (now - lastRateCheck >= 5000) {
+    portENTER_CRITICAL(&g_mux);
     uint32_t fr = g_frames;
+    portEXIT_CRITICAL(&g_mux);
     if (fr - lastFrames < 50) {
       Serial.println("# CSI がほとんど来ていません（2.4GHz か、ルーターの近くか確認）");
     }
