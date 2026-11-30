@@ -33,7 +33,8 @@ echo [3/5] Flashing ESP32-S3 on %PORT%...
   0x20000 "%FWDIR%esp32-csi-node-4mb.bin" || goto :err
 
 echo [4/5] Finding this PC's IP address...
-for /f %%I in ('"%PY%" -c "import socket;s=socket.socket(2,2);s.connect(('%ROUTER%',1));print(s.getsockname()[0])"') do set PCIP=%%I
+"%PY%" -c "import socket;s=socket.socket(2,2);s.connect(('%ROUTER%',1));print(s.getsockname()[0])" > pcip.txt
+set /p PCIP=<pcip.txt
 echo PC IP: %PCIP%
 
 echo [5/5] Writing Wi-Fi settings. Type the Wi-Fi password when asked.
