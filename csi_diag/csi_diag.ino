@@ -6,14 +6,16 @@
   表示の意味：
     CSI全部     … ESP32 が受け取った CSI の数（どの機器の電波でも数える）
     CSIルーター … そのうちルーターからの電波の数
-    ping成功/失敗 … ルーターへの ping の結果
+    ARP送信     … ルーターへ送った「問い合わせ」の数（ルーターの返事から CSI を取る）
     空きメモリ  … 残りのメモリ（KB）
 */
 
 #include <WiFi.h>
 #include "esp_wifi.h"
-#include "ping/ping_sock.h"
-#include "lwip/ip_addr.h"
+#include "esp_netif.h"
+#include "esp_netif_net_stack.h"
+#include "lwip/etharp.h"
+#include "lwip/tcpip.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -22,11 +24,13 @@ const char *WIFI_SSID = "YOUR_2.4GHz_SSID";
 const char *WIFI_PASS = "YOUR_PASSWORD";
 #endif
 
-const int PING_HZ = 20;
+const int ARP_HZ = 50;  // ルーターへの ARP 問い合わせ回数／秒（ping はルーターが返事をしないため）
 
 static uint8_t g_bssid[6];
 static volatile uint32_t g_csiAll = 0, g_csiRouter = 0;
-static volatile uint32_t g_pingOk = 0, g_pingFail = 0;
+static volatile uint32_t g_arpSent = 0;
+static struct netif *g_netif = nullptr;
+static ip4_addr_t g_gw;
 static volatile int g_discReason = 0;
 
 static void csiCb(void *, wifi_csi_info_t *info) {
@@ -35,8 +39,17 @@ static void csiCb(void *, wifi_csi_info_t *info) {
   if (memcmp(info->mac, g_bssid, 6) == 0) g_csiRouter = g_csiRouter + 1;
 }
 
-static void onPingOk(esp_ping_handle_t, void *) { g_pingOk = g_pingOk + 1; }
-static void onPingFail(esp_ping_handle_t, void *) { g_pingFail = g_pingFail + 1; }
+// lwIP のスレッド上で ARP 要求を送る
+static void arpRequest(void *) {
+  if (g_netif && etharp_request(g_netif, &g_gw) == ERR_OK) g_arpSent = g_arpSent + 1;
+}
+
+static void arpTask(void *) {
+  for (;;) {
+    tcpip_callback(arpRequest, nullptr);
+    vTaskDelay(pdMS_TO_TICKS(1000 / ARP_HZ));
+  }
+}
 
 void setup() {
   Serial.begin(115200);
@@ -88,38 +101,21 @@ void setup() {
   Serial.printf("CSI コールバック %s\n", esp_err_to_name(esp_wifi_set_csi_rx_cb(csiCb, nullptr)));
   Serial.printf("CSI 開始 %s\n", esp_err_to_name(esp_wifi_set_csi(true)));
 
-  // ping
-  esp_ping_config_t cfg;
-  memset(&cfg, 0, sizeof(cfg));
-  cfg.count = ESP_PING_COUNT_INFINITE;
-  cfg.interval_ms = 1000 / PING_HZ;
-  cfg.timeout_ms = 1000;
-  cfg.data_size = 32;
-  cfg.ttl = 64;
-  cfg.task_stack_size = 4096;
-  cfg.task_prio = 2;
-  IPAddress gw = WiFi.gatewayIP();
-  cfg.target_addr.type = IPADDR_TYPE_V4;
-  cfg.target_addr.u_addr.ip4.addr = (uint32_t)gw;
-  esp_ping_callbacks_t cbs;
-  memset(&cbs, 0, sizeof(cbs));
-  cbs.on_ping_success = onPingOk;
-  cbs.on_ping_timeout = onPingFail;
-  esp_ping_handle_t h;
-  esp_err_t pe = esp_ping_new_session(&cfg, &cbs, &h);
-  Serial.printf("ping 準備 %s\n", esp_err_to_name(pe));
-  if (pe == ESP_OK) Serial.printf("ping 開始 %s\n", esp_err_to_name(esp_ping_start(h)));
+  // ARP でルーターに返事をさせる
+  g_netif = (struct netif *)esp_netif_get_netif_impl(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"));
+  g_gw.addr = (uint32_t)WiFi.gatewayIP();
+  Serial.printf("ネットワーク取得 %s\n", g_netif ? "OK" : "失敗");
+  xTaskCreate(arpTask, "arp", 3072, nullptr, 2, nullptr);
   Serial.println("--- 1 秒ごとの数 ---");
 }
 
 void loop() {
-  static uint32_t a0 = 0, r0 = 0, ok0 = 0, ng0 = 0;
+  static uint32_t a0 = 0, r0 = 0, s0 = 0;
   delay(1000);
-  uint32_t a = g_csiAll, r = g_csiRouter, ok = g_pingOk, ng = g_pingFail;
-  Serial.printf("CSI全部 %3lu  CSIルーター %3lu  ping成功 %3lu  失敗 %3lu  Wi-Fi %s  電波 %d dBm  空きメモリ %u KB\n",
-                (unsigned long)(a - a0), (unsigned long)(r - r0),
-                (unsigned long)(ok - ok0), (unsigned long)(ng - ng0),
+  uint32_t a = g_csiAll, r = g_csiRouter, sn = g_arpSent;
+  Serial.printf("CSI全部 %3lu  CSIルーター %3lu  ARP送信 %3lu  Wi-Fi %s  電波 %d dBm  空きメモリ %u KB\n",
+                (unsigned long)(a - a0), (unsigned long)(r - r0), (unsigned long)(sn - s0),
                 WiFi.status() == WL_CONNECTED ? "接続中" : "切断",
                 WiFi.RSSI(), (unsigned)(ESP.getFreeHeap() / 1024));
-  a0 = a; r0 = r; ok0 = ok; ng0 = ng;
+  a0 = a; r0 = r; s0 = sn;
 }
