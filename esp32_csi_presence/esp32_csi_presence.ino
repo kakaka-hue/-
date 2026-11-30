@@ -15,6 +15,7 @@
   2. 書き込んで、ツール → シリアルプロッタ（115200bps）を開く
   3. 起動後 10 秒は部屋から出るか、じっとしている（無人の基準値を取る）
   4. 歩くと motion の線が threshold を超え、LED が赤になる
+  5. 基準値を測り直したいときは、無人にしてからシリアルで「c」を送信
 */
 
 #include <WiFi.h>
@@ -45,6 +46,7 @@ const int PING_HZ = 100;              // ルーターへの ping 回数／秒
 const uint32_t CALIB_MS = 10000;      // 起動後のキャリブレーション時間
 const uint32_t HOLD_MS = 5000;        // 動きが止まってから「無人」にするまでの時間
 const float THRESH_SIGMA = 4.0f;      // しきい値 = 平均 + 4σ
+const int MOTION_WINDOW = 100;        // 何フレーム分を平均するか（100 = 約 1 秒。大きいほど安定・反応は遅い）
 const int LED_PIN = 48;               // Freenove ESP32-S3 の RGB LED
 // =================
 
@@ -56,7 +58,7 @@ const int LED_PIN = 48;               // Freenove ESP32-S3 の RGB LED
 #endif
 
 #define MAX_SC 64     // LLTF のサブキャリア数
-#define RING 128      // 差分値のリングバッファ
+#define RING 256      // 差分値のリングバッファ
 
 static uint8_t g_bssid[6];
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -246,6 +248,18 @@ void loop() {
   uint32_t now = millis();
 
   static uint32_t pps = 0;
+
+  // シリアルで「c」を送ると基準値を測り直す（部屋を無人にしてから送る）
+  while (Serial.available()) {
+    if (Serial.read() == 'c') {
+      t0 = now;
+      calSum = calSq = 0;
+      calN = 0;
+      calibrated = false;
+      present = false;
+      threshold = 0;
+    }
+  }
 #if TEXT_MODE
   static uint32_t lastText = 0;
 #endif
@@ -263,7 +277,7 @@ void loop() {
   if (now - lastPrint < 100) return;  // 10 回／秒で更新
   lastPrint = now;
 
-  float motion = recentMotion(50);  // 直近 0.5 秒
+  float motion = recentMotion(MOTION_WINDOW);
 
   if (!calibrated) {
     if (now - t0 > 2000) {  // 最初の 2 秒は捨てる
