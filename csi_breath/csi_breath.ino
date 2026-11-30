@@ -26,7 +26,7 @@
 const uint8_t CHANNEL = 6;                                        // 送信機と同じ
 const uint8_t TX_MAC[6] = {0x1a, 0x00, 0x00, 0x00, 0x00, 0x00};   // 送信機と同じ
 #define TEXT_MODE 1
-const float MOVE_TH = 13.0f;         // これを超えたら「動いている」（esp32_csi_presence の threshold を目安に）
+const float MOVE_TH = 18.0f;         // これを超えたら「動いている」。座っているだけで超えてしまうなら上げる
 const float BREATH_MIN_CONF = 0.35f; // 呼吸のリズムの確からしさ（0〜1）がこれ以上なら「呼吸あり」
 const int LED_PIN = 48;
 // =================
@@ -39,6 +39,7 @@ const int LED_PIN = 48;
 #define TOPK 8        // 呼吸の解析に使う、ゆれの大きいサブキャリアの数
 #define LAG_MIN 20    // 呼吸の周期 2 秒（30 回/分）
 #define LAG_MAX 80    // 呼吸の周期 8 秒（7.5 回/分）
+#define HP_HALF 40    // ゆっくりした変化（約 8 秒より長い周期）を取り除く幅（片側 4 秒）
 
 // Arduino IDE は関数の宣言をファイルの先頭に自動で足すので、型は一番上で定義しておく
 struct Breath { float bpm; float conf; int best; };
@@ -157,18 +158,22 @@ static Breath analyzeBreath(int n) {
   Breath r = {0, 0, 0};
   float var[NSC];
   for (int k = 0; k < NSC; k++) {
-    // 直線のトレンドを引く
-    float st = 0, sx = 0, stt = 0, stx = 0;
-    for (int t = 0; t < n; t++) { float x = s_copy[t][k]; st += t; sx += x; stt += (float)t * t; stx += t * x; }
-    float den = n * stt - st * st;
-    float a = den != 0 ? (n * stx - st * sx) / den : 0;
-    float b0 = (sx - a * st) / n;
-    // 0.5 秒の移動平均で細かいノイズを消す
+    // ① 前後 4 秒の平均を引いて、呼吸より遅い変化（置き場所の温度やゲインのゆらぎ）を取り除く
+    static float cs[WIN + 1];
+    cs[0] = 0;
+    for (int t = 0; t < n; t++) cs[t + 1] = cs[t] + s_copy[t][k];
+    static float hp[WIN];
+    for (int t = 0; t < n; t++) {
+      int lo = t - HP_HALF < 0 ? 0 : t - HP_HALF;
+      int hi = t + HP_HALF >= n ? n - 1 : t + HP_HALF;
+      hp[t] = s_copy[t][k] - (cs[hi + 1] - cs[lo]) / (hi - lo + 1);
+    }
+    // ② 0.5 秒の移動平均で細かいノイズを消す
     float v = 0;
     for (int t = 0; t < n; t++) {
-      float s = 0; int c = 0;
-      for (int j = t - 2; j <= t + 2; j++) if (j >= 0 && j < n) { s += s_copy[j][k] - (a * j + b0); c++; }
-      s_x[k][t] = s / c;
+      float sm = 0; int c = 0;
+      for (int j = t - 2; j <= t + 2; j++) if (j >= 0 && j < n) { sm += hp[j]; c++; }
+      s_x[k][t] = sm / c;
       v += s_x[k][t] * s_x[k][t];
     }
     var[k] = v / n;
