@@ -7,7 +7,8 @@
   - ボード：ESP32-S3（Freenove ESP32-S3 WROOM で想定）
   - Arduino IDE：ボード「ESP32S3 Dev Module」、esp32 ボードパッケージ 3.x
   - 出力：シリアルプロッタ（115200bps）でグラフ表示
-  - 内蔵 RGB LED（GPIO48）：緑＝無人、赤＝人の動きあり、青＝キャリブレーション中
+  - 内蔵 RGB LED（GPIO48）：緑＝無人、赤＝人の動きあり、青＝基準値の測定中、黄＝CSI が来ていない
+  - TEXT_MODE 1 にするとシリアルモニタで日本語の状態表示
 
   使い方：
   1. 下の WIFI_SSID / WIFI_PASS を自宅の 2.4GHz の Wi-Fi に書き換える
@@ -29,12 +30,24 @@ const char *WIFI_PASS = "YOUR_PASSWORD";
 // 1 = 生データ出力（CSV。あとで Python で呼吸解析などに使う）。921600bps
 #define RAW_MODE 0
 
+// RAW_MODE 0 のときの表示方法
+// 0 = シリアルプロッタ用（数値だけを出す。文字は出さない）
+// 1 = シリアルモニタ用（1 秒ごとに日本語で状態を表示）
+#define TEXT_MODE 0
+
 const int PING_HZ = 100;              // ルーターへの ping 回数／秒
 const uint32_t CALIB_MS = 10000;      // 起動後のキャリブレーション時間
 const uint32_t HOLD_MS = 5000;        // 動きが止まってから「無人」にするまでの時間
 const float THRESH_SIGMA = 4.0f;      // しきい値 = 平均 + 4σ
 const int LED_PIN = 48;               // Freenove ESP32-S3 の RGB LED
 // =================
+
+// 文字のログはプロッタの表示を崩すので、プロッタ用の設定では出さない
+#if RAW_MODE || TEXT_MODE
+#define LOG(...) Serial.printf(__VA_ARGS__)
+#else
+#define LOG(...) do {} while (0)
+#endif
 
 #define MAX_SC 64     // LLTF のサブキャリア数
 #define RING 128      // 差分値のリングバッファ
@@ -139,7 +152,7 @@ static void startPing() {
   if (esp_ping_new_session(&cfg, &cbs, &h) == ESP_OK) {
     esp_ping_start(h);
   } else {
-    Serial.println("# ping の開始に失敗");
+    LOG("ping の開始に失敗\n");
   }
 }
 
@@ -190,13 +203,13 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);  // 省電力で受信が間引かれるのを防ぐ
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.print("# Wi-Fi 接続中");
+  LOG("Wi-Fi 接続中");
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
-    Serial.print(".");
+    LOG(".");
   }
-  Serial.println();
-  Serial.printf("# 接続 OK  IP=%s  ルーター=%s  ch=%d  RSSI=%d\n",
+  LOG("\n");
+  LOG("接続 OK  IP %s  ルーター %s  チャンネル %d  電波強度 %d dBm\n",
                 WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
                 WiFi.channel(), WiFi.RSSI());
 
@@ -226,19 +239,22 @@ void loop() {
   static bool calibrated = false, present = false;
   uint32_t now = millis();
 
-  // 受信が来ているかの確認（5 秒ごと）
-  if (now - lastRateCheck >= 5000) {
+  static uint32_t pps = 0;
+#if TEXT_MODE
+  static uint32_t lastText = 0;
+#endif
+
+  // 1 秒あたりの CSI 受信数
+  if (now - lastRateCheck >= 1000) {
     portENTER_CRITICAL(&g_mux);
     uint32_t fr = g_frames;
     portEXIT_CRITICAL(&g_mux);
-    if (fr - lastFrames < 50) {
-      Serial.println("# CSI がほとんど来ていません（2.4GHz か、ルーターの近くか確認）");
-    }
+    pps = fr - lastFrames;
     lastFrames = fr;
     lastRateCheck = now;
   }
 
-  if (now - lastPrint < 100) return;  // 10 回／秒で表示
+  if (now - lastPrint < 100) return;  // 10 回／秒で更新
   lastPrint = now;
 
   float motion = recentMotion(50);  // 直近 0.5 秒
@@ -255,20 +271,32 @@ void loop() {
       threshold = fmaxf(m + THRESH_SIGMA * sd, m * 1.5f);
       calibrated = true;
     }
-    Serial.printf("motion:%.2f\n", motion);
-    return;
+  } else {
+    if (motion > threshold) {
+      present = true;
+      lastMotionMs = now;
+    } else if (present && now - lastMotionMs > HOLD_MS) {
+      present = false;
+    }
   }
 
-  if (motion > threshold) {
-    present = true;
-    lastMotionMs = now;
-  } else if (present && now - lastMotionMs > HOLD_MS) {
-    present = false;
-  }
-  if (present) ledColor(40, 0, 0); else ledColor(0, 20, 0);
+  // LED：黄＝CSI が来ていない、青＝基準値の測定中、赤＝人の動きあり、緑＝無人
+  if (pps < 20 && now - t0 > 3000) ledColor(30, 20, 0);
+  else if (!calibrated) ledColor(0, 0, 20);
+  else if (present) ledColor(40, 0, 0);
+  else ledColor(0, 20, 0);
 
-  // シリアルプロッタ用：「名前:値」をカンマ区切り
+#if TEXT_MODE
+  if (now - lastText >= 1000) {
+    lastText = now;
+    Serial.printf("CSI受信 %3lu回/秒  motion %6.2f  threshold %6.2f  %s\n",
+                  (unsigned long)pps, motion, threshold,
+                  !calibrated ? "基準値を測定中" : (present ? "人の動きあり" : "無人"));
+  }
+#else
+  // シリアルプロッタ用：数値だけ、毎回同じ 3 本の線
   Serial.printf("motion:%.2f,threshold:%.2f,present:%.2f\n",
                 motion, threshold, present ? threshold * 1.5f : 0.0f);
+#endif
 #endif
 }
