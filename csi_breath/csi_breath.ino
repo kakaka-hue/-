@@ -40,6 +40,9 @@ const int LED_PIN = 48;
 #define LAG_MIN 20    // 呼吸の周期 2 秒（30 回/分）
 #define LAG_MAX 80    // 呼吸の周期 8 秒（7.5 回/分）
 
+// Arduino IDE は関数の宣言をファイルの先頭に自動で足すので、型は一番上で定義しておく
+struct Breath { float bpm; float conf; int best; };
+
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 static int8_t g_sel[NSC];
 static int g_nsel = 0;
@@ -148,8 +151,6 @@ static float motionLast(int n) {
   }
   return total / NSC / 10.0f;  // ×1000 で保存しているので /1000×100 = /10
 }
-
-struct Breath { float bpm; float conf; int best; };
 
 // 呼吸のリズムを探す：トレンドを除いて平滑化 → ゆれの大きいサブキャリアの自己相関の山
 static Breath analyzeBreath(int n) {
