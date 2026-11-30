@@ -301,7 +301,7 @@ void loop() {
   }
 
   // LED：黄＝CSI が来ていない、青＝基準値の測定中、赤＝人の動きあり、緑＝無人
-  if (pps < 20 && now - t0 > 3000) ledColor(30, 20, 0);
+  if (pps < 5 && now - t0 > 3000) ledColor(30, 20, 0);   // ほぼ届いていない時だけ黄
   else if (!calibrated) ledColor(0, 0, 20);
   else if (present) ledColor(40, 0, 0);
   else ledColor(0, 20, 0);
